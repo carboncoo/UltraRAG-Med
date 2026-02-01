@@ -15,9 +15,6 @@ pipeline:
 - retriever.retriever_init
 - retriever.retriever_search
 - generation.generation_init
-- prompt.qa_boxed
-- generation.multimodal_generate:
-    input:
-      multimodal_path: ret_psg
+- prompt.qa_multimodal_rag
+- generation.interleaved_multimodal_generate
 - custom.output_extract_from_boxed
-- evaluation.evaluate

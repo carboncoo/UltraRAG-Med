@@ -886,7 +886,7 @@ class Retriever:
         query_instruction: str = "",
         collection_name: str = "",
         is_multimodal: bool = False,
-    ) -> Dict[str, List[List[str]]]:
+    ) -> Dict[str, List[List[Any]]]:
         """Search for passages using query embeddings.
 
         Args:
@@ -972,11 +972,11 @@ class Retriever:
         elif self.backend == "openai" and is_multimodal:
             query_embedding = []
             for i in tqdm(
-                range(0, len(queries), self.batch_size),
+                range(0, len(query_list), self.batch_size),
                 desc="[openai] Embedding:",
                 unit="batch",
             ):
-                chunk = queries[i : i + self.batch_size]
+                chunk = query_list[i : i + self.batch_size]
                 tasks = []
                 for q in chunk:
                     text_part = ""
@@ -986,8 +986,11 @@ class Retriever:
                         img_part = q.get("image")
                     else:
                         text_part = str(q)
-                        
-                    msgs = self._build_qwen3_messages(text_part, img_part, instruction)
+                    
+                    if query_instruction:
+                        msgs = self._build_qwen3_messages(text_part, img_part, query_instruction)
+                    else:
+                        msgs = self._build_qwen3_messages(text_part, img_part)
                     tasks.append(self._fetch_single_chat_embedding(msgs))
                 
                 if tasks:

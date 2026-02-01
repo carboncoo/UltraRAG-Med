@@ -676,6 +676,59 @@ def evisrag_vqa(
         ret.append(p)
     return ret
 
+@app.prompt(output="q_ls,ret_psg,template->prompt_ls")
+def qa_multimodal_rag(
+    q_ls: List[str], 
+    ret_psg: List[List[Dict[str, Any]]], 
+    template: Union[str, Path]
+) -> Dict[str, Any]:
+    """适配 [{"contents": "...", "image": "..."}] 结构的 Prompt 函数"""
+    
+    app.logger.info(f"ret_psg: {ret_psg}")
+    
+    template_obj = load_prompt_template(template)
+    prompt_ls = []
+    image_paths_ls = [] # 记录每组 prompt 对应的图片路径列表
+
+    for q, docs in zip(q_ls, ret_psg):
+        # 1. 提取当前问题对应的所有文档文本 (兼容 "text" 和 "contents")
+        texts = []
+        for d in docs:
+            # 尝试获取不同的可能键名
+            t = d.get("text") or d.get("contents")
+            if t:
+                texts.append(t)
+        
+        # 2. 提取图片路径 (兼容 "image" 和 "image_path")
+        # 注意：如果检索端没有返回图片，这里 images 确实会是空
+        images = [d[k] for d in docs for k in ["image", "image_path"] if d.get(k)]
+        
+        # 3. 组装参考文档字符串
+        if texts:
+            documents_text = "\n\n".join(f"[参考文档 {i+1}]: {t}" for i, t in enumerate(texts))
+        else:
+            documents_text = "暂无相关参考文档。"
+            app.logger.warning(f"Warning: No content found for query: {q[:20]}...")
+
+        # 4. 渲染模板
+        p = _safe_render(
+            template_obj, 
+            question=q, 
+            documents=documents_text, 
+            images=images
+        )
+        
+        prompt_ls.append(p)
+        image_paths_ls.append(images)
+        
+    app.logger.info(f"prompt_ls: {prompt_ls}")
+    app.logger.info(f"image_paths_ls: {image_paths_ls}")
+
+    # 返回一个字典，方便后续解包传给 generation 函数
+    return {
+        "text_prompt_ls": prompt_ls,
+        "image_paths_ls": image_paths_ls
+    }
 
 # ==================== SurveyCPM Prompts ====================
 

@@ -9,6 +9,7 @@ from openai import AsyncOpenAI, AuthenticationError
 from openai._utils._logs import httpx_logger
 from tqdm import tqdm
 import base64
+import json
 import mimetypes
 
 from fastmcp.exceptions import ToolError
@@ -58,6 +59,10 @@ class Generation:
         mcp_inst.tool(
             self.multimodal_generate,
             output="multimodal_path,prompt_ls,system_prompt,image_tag->ans_ls",
+        )
+        mcp_inst.tool(
+            self.interleaved_multimodal_generate,
+            output="prompt_ls,system_prompt,image_tag->ans_ls",
         )
         mcp_inst.tool(
             self.multiturn_generate,
@@ -501,6 +506,163 @@ class Generation:
 
         # Call generation (pass single message list)
         ret = await self._generate([full_messages])
+        return {"ans_ls": ret}
+    
+    async def interleaved_multimodal_generate(
+        self,
+        prompt_ls: List[Union[str, Dict[str, Any]]],
+        system_prompt: str = "",
+        image_tag: Optional[str] = None,
+    ) -> Dict[str, List[str]]:
+        """Generate responses with multimodal inputs (text + images).
+
+        Args:
+            multimodal_path: List of image path lists (one per prompt)
+            prompt_ls: List of text prompts
+            system_prompt: Optional system prompt
+            image_tag: Optional tag to split prompt and insert images (e.g., "<image>")
+
+        Returns:
+            Dictionary with 'ans_ls' containing generated responses
+
+        Raises:
+            ValueError: If image tag count doesn't match image path count
+        """
+        parsed_prompts = []
+        parsed_paths = []
+        
+        try:
+            for item in prompt_ls:
+                # 1. 从 FastMCP 消息对象中提取 text 内容
+                if hasattr(item, "content"): # 处理 FastMCP Message 对象
+                    raw_text = item.content[0].text
+                elif isinstance(item, dict) and "content" in item: # 处理字典封装
+                    raw_text = item["content"]["text"]
+                elif isinstance(item, dict) and "text" in item:
+                    raw_text = item["text"]
+                else:
+                    raw_text = str(item)
+
+                # 2. 解析 JSON 字符串 (日志显示业务数据被转成了 JSON 存放在 text 里)
+                data = json.loads(raw_text)
+                
+                # 日志结构显示 data 是 {"text_prompt_ls": [...], "image_paths_ls": [[], []]}
+                if isinstance(data, dict) and "text_prompt_ls" in data:
+                    parsed_prompts.extend(data["text_prompt_ls"])
+                    parsed_paths.extend(data["image_paths_ls"])
+                else:
+                    # 如果不是预期的结构，则回退处理
+                    parsed_prompts.append(raw_text)
+                    parsed_paths.append([])
+        except Exception as e:
+            app.logger.error(f"Failed to parse interleaved multimodal data: {e}")
+            # 保底逻辑：如果解析失败，尝试按原样处理
+            prompts = [str(p) for p in self._extract_text_prompts(prompt_ls)]
+            multimodal_path = [[] for _ in prompts]
+        else:
+            prompts = parsed_prompts
+            multimodal_path = parsed_paths
+        
+        system_prompt = str(system_prompt or "").strip()
+        add_system = bool(system_prompt)
+        
+        app.logger.info(f"prompts: {prompts}")
+        if not prompts:
+            info_msg = (
+                "empty prompt list; return empty ans_ls."
+                f"system_prompt={system_prompt}"
+            )
+            app.logger.info(info_msg)
+            return {"ans_ls": []}
+
+        paths: List[List[str]] = []
+        mm_len = len(multimodal_path or [])
+        if mm_len < len(prompts):
+            warn_msg = (
+                f"multimodal_path shorter than prompts: {mm_len} < {len(prompts)}; "
+                "missing entries will be treated as empty."
+            )
+            app.logger.warning(warn_msg)
+        elif mm_len > len(prompts):
+            warn_msg = (
+                f"multimodal_path longer than prompts: {mm_len} > {len(prompts)}; "
+                "extra entries will be ignored."
+            )
+            app.logger.warning(warn_msg)
+
+        for i in range(len(prompts)):
+            entry = multimodal_path[i] if i < mm_len else []
+            if isinstance(entry, (str, bytes)):
+                entry = [str(entry)]
+            elif not isinstance(entry, list):
+                warn_msg = (
+                    f"idx={i} path entry not list/str; "
+                    "got {type(entry)}; "
+                    "fallback to empty list."
+                )
+                app.logger.warning(warn_msg)
+                entry = []
+            paths.append([str(pth).strip() for pth in entry])
+
+        msg_ls: List[List[Dict[str, Any]]] = []
+        for i, (p, pths) in enumerate(zip(prompts, paths)):
+            msgs: List[Dict[str, Any]] = []
+            if add_system:
+                msgs.append({"role": "system", "content": system_prompt})
+
+            content: List[Dict[str, Any]] = []
+
+            use_tag_mode = bool(image_tag) and bool(str(image_tag).strip())
+            tag = str(image_tag).strip() if use_tag_mode else None
+
+            if use_tag_mode:
+                prompt_image_num = p.count(tag)
+                actual_image_num = len(pths)
+                if prompt_image_num != actual_image_num:
+                    raise ValueError(
+                        f"Number of ({tag}) image tag: ({prompt_image_num}) "
+                        f"does not match number of image paths: ({actual_image_num})"
+                    )
+
+                parts = p.split(tag)
+                for j, part in enumerate(parts):
+                    if part.strip():
+                        content.append({"type": "text", "text": part})
+                    if j < actual_image_num:
+                        mp = pths[j]
+                        if not mp:
+                            continue
+                        try:
+                            content.append(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": self._to_data_url(mp)},
+                                }
+                            )
+                        except Exception as e:
+                            app.logger.warning(
+                                f"[Image skip] idx={j}, path={mp}, err={e}"
+                            )
+            else:
+                for mp in pths:
+                    if not mp:
+                        continue
+                    try:
+                        content.append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": self._to_data_url(mp)},
+                            }
+                        )
+                    except Exception as e:
+                        app.logger.warning(f"[Image skip] idx={i}, path={mp}, err={e}")
+                content.append({"type": "text", "text": p})
+
+            msgs.append({"role": "user", "content": content})
+            msg_ls.append(msgs)
+
+        ret = await self._generate(msg_ls)
+        app.logger.info(f"ans_ls[{len(ret)}]: {ret}")
         return {"ans_ls": ret}
 
     async def multimodal_generate(
