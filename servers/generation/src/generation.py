@@ -566,7 +566,6 @@ class Generation:
         system_prompt = str(system_prompt or "").strip()
         add_system = bool(system_prompt)
         
-        app.logger.info(f"prompts: {prompts}")
         if not prompts:
             info_msg = (
                 "empty prompt list; return empty ans_ls."
@@ -602,7 +601,15 @@ class Generation:
                 )
                 app.logger.warning(warn_msg)
                 entry = []
-            paths.append([str(pth).strip() for pth in entry])
+            flat_entry = []
+            for item in entry:
+                if isinstance(item, list):
+                    # 如果元素还是列表（来自多个检索文档），则展开 (extend)
+                    flat_entry.extend([str(sub).strip() for sub in item if sub])
+                elif item:
+                    # 如果元素是路径字符串，则直接添加 (append)
+                    flat_entry.append(str(item).strip())
+            paths.append(flat_entry)
 
         msg_ls: List[List[Dict[str, Any]]] = []
         for i, (p, pths) in enumerate(zip(prompts, paths)):
@@ -661,6 +668,33 @@ class Generation:
             msgs.append({"role": "user", "content": content})
             msg_ls.append(msgs)
 
+        # 遍历 batch 中的每一条数据（通常是一个对话历史列表）
+        for i, msgs_i in enumerate(msg_ls):
+            clean_msgs = [] # 用于存放当前 batch 整理后的所有消息
+            
+            for msg in msgs_i:
+                # 浅拷贝消息字典，避免修改原始数据（非常重要！）
+                # 如果不拷贝，你修改 log 数据的同时，可能会把传给模型的原始数据也改坏了
+                clean_msg = msg.copy()
+                
+                # 只处理 user 角色的多模态内容
+                if msg['role'] == "user" and isinstance(msg.get('content'), list):
+                    clean_content = []
+                    for part in msg['content']:
+                        # 如果是图片，替换为占位符
+                        if isinstance(part, dict) and part.get('type') == "image_url":
+                            # 这里只保留结构，隐藏巨大的 url 数据
+                            clean_content.append({"type": "image_url", "image_url": "..."})
+                        else:
+                            # 如果是文本，直接添加 'part' 本身（修正了你的 msg_i 错误）
+                            clean_content.append(part)
+                    
+                    clean_msg['content'] = clean_content
+                
+                clean_msgs.append(clean_msg)
+            # 打印完整的对话历史
+            app.logger.info(f"msg_ls[{i}] (Cleaned): {clean_msgs}")
+            
         ret = await self._generate(msg_ls)
         app.logger.info(f"ans_ls[{len(ret)}]: {ret}")
         return {"ans_ls": ret}

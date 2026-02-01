@@ -76,8 +76,7 @@ class Retriever:
         """
         return {k: v for k, v in (d or {}).items() if k not in banned and v is not None}
 
-    # [新增] 辅助函数：构造 Qwen3-VL 的 Chat Embedding Messages
-    def _build_qwen3_messages(self, text_content: str, image_path: Optional[str] = None, instruction: str = "Represent the user's input.") -> List[Dict[str, Any]]:
+    def _build_qwen3_messages(self, text_content: str, image_paths: List[str] = None, instruction: str = "Represent the medical session.") -> List[Dict[str, Any]]:
         messages = [
             {
                 "role": "system",
@@ -86,28 +85,27 @@ class Retriever:
         ]
         
         user_content = []
-        # 1. 图片部分
-        if image_path and os.path.exists(image_path):
-            try:
-                with open(image_path, "rb") as img_f:
-                    b64_str = base64.b64encode(img_f.read()).decode("utf-8")
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{b64_str}"}
-                })
-            except Exception as e:
-                app.logger.warning(f"Failed to encode image {image_path}: {e}")
-        
-        # 2. 文本部分
+        # 1. 遍历并添加所有图片
+        if image_paths:
+            for p in image_paths:
+                if os.path.exists(p):
+                    try:
+                        with open(p, "rb") as img_f:
+                            b64_str = base64.b64encode(img_f.read()).decode("utf-8")
+                        user_content.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64_str}"}
+                        })
+                    except Exception as e:
+                        app.logger.warning(f"Failed to encode image {p}: {e}")
+
+        # 2. 添加文本内容
         if text_content:
             user_content.append({"type": "text", "text": text_content})
         
-        # 容错：如果既没图片也没文本（或只有图片），补一个空文本以符合 API 习惯
-        if not text_content and (not image_path or not user_content): 
-             user_content.append({"type": "text", "text": ""})
-        elif not text_content and image_path:
-             # 有图片无文本，Qwen3 示例中补了空文本
-             user_content.append({"type": "text", "text": ""})
+        # 容错处理
+        if not user_content:
+            user_content.append({"type": "text", "text": ""})
 
         messages.append({"role": "user", "content": user_content})
         messages.append({"role": "assistant", "content": [{"type": "text", "text": ""}]})
@@ -371,15 +369,23 @@ class Retriever:
                             else: 
                                 entry["text"] = ""
                             
-                            # 提取图片
-                            img_path = item.get("image_path", item.get("image", None))
-                            if img_path:
-                                if not os.path.isabs(str(img_path)):
-                                    entry["image"] = str((corpus_dir / str(img_path)).resolve())
-                                else:
-                                    entry["image"] = str(img_path)
-                            if not entry:
-                                error_msg = f"Line {i}: both key 'text' and 'image' are missing. full item={item}"
+                            # 2. 提取多图片列表 (兼容单图 'image' 和多图 'images')
+                            raw_images = item.get("images", [])
+                            if not raw_images and "image" in item:
+                                raw_images = [item["image"]]
+                            
+                            processed_images = []
+                            for img_p in raw_images:
+                                if img_p:
+                                    if not os.path.isabs(str(img_p)):
+                                        processed_images.append(str((corpus_dir / str(img_p)).resolve()))
+                                    else:
+                                        processed_images.append(str(img_p))
+                            
+                            entry["images"] = processed_images
+                            
+                            if not entry["text"] and not entry["images"]:
+                                error_msg = f"Line {i}: Both 'text' and 'images' are missing. item={item}"
                                 app.logger.error(error_msg)
                                 raise ValueError(error_msg)
                             
@@ -625,20 +631,9 @@ class Retriever:
                     tasks = []
                     
                     for item in chunk:
-                        # 解析 item (可能是 dict 也可能是 str)
-                        text_content = ""
-                        image_path = None
-                        
-                        if isinstance(item, dict):
-                            text_content = item.get("text", "")
-                            image_path = item.get("image")
-                        else:
-                            text_content = str(item)
-                        
-                        # 构造 messages
-                        msgs = self._build_qwen3_messages(text_content, image_path)
-                        
-                        # 创建并发任务
+                        text_val = item.get("text", "")
+                        imgs_val = item.get("images", []) # 此时是列表
+                        msgs = self._build_qwen3_messages(text_val, imgs_val)
                         tasks.append(self._fetch_single_chat_embedding(msgs))
                     
                     # 并发执行 Batch
@@ -980,17 +975,19 @@ class Retriever:
                 tasks = []
                 for q in chunk:
                     text_part = ""
-                    img_part = None
+                    imgs_part = None
                     if isinstance(q, dict):
-                        text_part = q.get("text", "")
-                        img_part = q.get("image")
+                        text_part = q.get("text", q.get("contents", ""))
+                        imgs_part = q.get("images", [])
+                        if not imgs_part and "image" in q:
+                            imgs_part = [q["image"]]
                     else:
                         text_part = str(q)
                     
                     if query_instruction:
-                        msgs = self._build_qwen3_messages(text_part, img_part, query_instruction)
+                        msgs = self._build_qwen3_messages(text_part, imgs_part, query_instruction)
                     else:
-                        msgs = self._build_qwen3_messages(text_part, img_part)
+                        msgs = self._build_qwen3_messages(text_part, imgs_part)
                     tasks.append(self._fetch_single_chat_embedding(msgs))
                 
                 if tasks:

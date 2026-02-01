@@ -701,7 +701,7 @@ def qa_multimodal_rag(
         
         # 2. 提取图片路径 (兼容 "image" 和 "image_path")
         # 注意：如果检索端没有返回图片，这里 images 确实会是空
-        images = [d[k] for d in docs for k in ["image", "image_path"] if d.get(k)]
+        images = [d[k] for d in docs for k in ["image", "image_path", "images"] if d.get(k)]
         
         # 3. 组装参考文档字符串
         if texts:
