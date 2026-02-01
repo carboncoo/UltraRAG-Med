@@ -1,0 +1,41 @@
+# multimodal_rag_final.yaml
+# Text Retriever + RAG Prompt + Image + Local Multimodal LLM
+
+servers:
+  benchmark: servers/benchmark
+  retriever: servers/retriever
+  prompt: servers/prompt
+  generation: servers/generation
+  evaluation: servers/evaluation
+  custom: servers/custom
+
+pipeline:
+  # 1. Load questions, images, GT
+  - benchmark.get_data
+
+  # 2. Retriever lifecycle
+  - retriever.retriever_init
+  - retriever.retriever_embed
+  - retriever.retriever_index
+  - retriever.retriever_search
+
+  # 3. Init generator (vLLM / multimodal model)
+  - generation.generation_init
+
+  # 4. Build RAG prompt (❗ret_psg 真正注入)
+  - prompt.qa_rag_boxed:
+      input:
+        q_ls: q_ls
+        ret_psg: ret_psg
+
+  # 5. image_ls → multimodal_path
+  - custom.rename_image_ls_to_multimodal_path
+
+  # 6. Multimodal generation (text + image)
+  - generation.multimodal_generate
+
+  # 7. Extract final answer
+  - custom.output_extract_from_boxed   # 或你之后改成 FINAL_ANSWER 的抽取
+
+  # 8. Evaluation
+  - evaluation.evaluate

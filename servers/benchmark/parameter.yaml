@@ -1,0 +1,11 @@
+# servers/benchmark/parameter.yaml
+benchmark:
+  name: nq
+  path: data/sample_nq_10.jsonl
+  key_map:
+    q_ls: question
+    gt_ls: golden_answers
+    image_ls: image_path
+  shuffle: false
+  seed: 42
+  limit: -1
