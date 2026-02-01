@@ -667,36 +667,10 @@ class Generation:
 
             msgs.append({"role": "user", "content": content})
             msg_ls.append(msgs)
-
-        # 遍历 batch 中的每一条数据（通常是一个对话历史列表）
-        for i, msgs_i in enumerate(msg_ls):
-            clean_msgs = [] # 用于存放当前 batch 整理后的所有消息
-            
-            for msg in msgs_i:
-                # 浅拷贝消息字典，避免修改原始数据（非常重要！）
-                # 如果不拷贝，你修改 log 数据的同时，可能会把传给模型的原始数据也改坏了
-                clean_msg = msg.copy()
-                
-                # 只处理 user 角色的多模态内容
-                if msg['role'] == "user" and isinstance(msg.get('content'), list):
-                    clean_content = []
-                    for part in msg['content']:
-                        # 如果是图片，替换为占位符
-                        if isinstance(part, dict) and part.get('type') == "image_url":
-                            # 这里只保留结构，隐藏巨大的 url 数据
-                            clean_content.append({"type": "image_url", "image_url": "..."})
-                        else:
-                            # 如果是文本，直接添加 'part' 本身（修正了你的 msg_i 错误）
-                            clean_content.append(part)
-                    
-                    clean_msg['content'] = clean_content
-                
-                clean_msgs.append(clean_msg)
-            # 打印完整的对话历史
-            app.logger.info(f"msg_ls[{i}] (Cleaned): {clean_msgs}")
             
         ret = await self._generate(msg_ls)
-        app.logger.info(f"ans_ls[{len(ret)}]: {ret}")
+        for i, ret_i in enumerate(ret):
+            app.logger.info(f"ans_ls[{i}]: {ret_i}")
         return {"ans_ls": ret}
 
     async def multimodal_generate(

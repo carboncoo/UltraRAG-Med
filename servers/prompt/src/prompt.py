@@ -676,58 +676,105 @@ def evisrag_vqa(
         ret.append(p)
     return ret
 
-@app.prompt(output="q_ls,ret_psg,template->prompt_ls")
+@app.prompt(output="q_ls,image_ls,ret_psg,template->prompt_ls")
 def qa_multimodal_rag(
     q_ls: List[str], 
+    image_ls: List[Union[str, List[str]]], 
     ret_psg: List[List[Dict[str, Any]]], 
     template: Union[str, Path]
 ) -> Dict[str, Any]:
-    """适配 [{"contents": "...", "image": "..."}] 结构的 Prompt 函数"""
     
-    app.logger.info(f"ret_psg: {ret_psg}")
+    # 1. 获取目标 Batch 大小
+    batch_size = len(q_ls)
+    app.logger.info(f"Batch Size: {batch_size}")
     
+    # 2. 长度对齐：image_ls
+    # 确保 image_ls 至少是一个列表
+    if image_ls is None:
+        image_ls = []
+    
+    # 如果图片列表长度不够，用空列表 [] 补齐
+    if len(image_ls) < batch_size:
+        missing_count = batch_size - len(image_ls)
+        app.logger.warning(f"image_ls length ({len(image_ls)}) < batch_size. Padding {missing_count} empty lists.")
+        image_ls.extend([[]] * missing_count)
+    
+    # 3. 长度对齐：ret_psg (理论上不应该少，但为了稳健性也补齐)
+    if ret_psg is None:
+        ret_psg = []
+        
+    if len(ret_psg) < batch_size:
+        missing_count = batch_size - len(ret_psg)
+        app.logger.warning(f"ret_psg length ({len(ret_psg)}) < batch_size. Padding {missing_count} empty lists.")
+        ret_psg.extend([[]] * missing_count)
+
     template_obj = load_prompt_template(template)
     prompt_ls = []
-    image_paths_ls = [] # 记录每组 prompt 对应的图片路径列表
+    final_image_paths_ls = []
 
-    for q, docs in zip(q_ls, ret_psg):
-        # 1. 提取当前问题对应的所有文档文本 (兼容 "text" 和 "contents")
-        texts = []
+    # 4. 现在 zip 是安全的，一定会循环 batch_size 次
+    for i, (q, docs, q_imgs) in enumerate(zip(q_ls, ret_psg, image_ls)):
+        
+        # --- A. 处理参考文档 (Reference) ---
+        ref_texts = []
+        ref_images = []
+        
         for d in docs:
-            # 尝试获取不同的可能键名
             t = d.get("text") or d.get("contents")
             if t:
-                texts.append(t)
-        
-        # 2. 提取图片路径 (兼容 "image" 和 "image_path")
-        # 注意：如果检索端没有返回图片，这里 images 确实会是空
-        images = [d[k] for d in docs for k in ["image", "image_path", "images"] if d.get(k)]
-        
-        # 3. 组装参考文档字符串
-        if texts:
-            documents_text = "\n\n".join(f"[参考文档 {i+1}]: {t}" for i, t in enumerate(texts))
-        else:
-            documents_text = "暂无相关参考文档。"
-            app.logger.warning(f"Warning: No content found for query: {q[:20]}...")
+                ref_texts.append(t)
+            
+            for k in ["images", "image", "image_path"]:
+                val = d.get(k)
+                if val:
+                    if isinstance(val, list):
+                        ref_images.extend([v for v in val if v])
+                    else:
+                        ref_images.append(val)
+                    break 
 
-        # 4. 渲染模板
+        documents_text = "\n\n".join(f"[参考文档 {i+1}]: {t}" for i, t in enumerate(ref_texts)) if ref_texts else "暂无相关参考文档。"
+
+        # ================== 打印检索内容日志 ==================
+        app.logger.info(f"\n{'='*20} [Batch Item {i}] Retrieval Debug {'='*20}")
+        app.logger.info(f"Query: {q}")
+        app.logger.info(f"Found Reference Images: {len(ref_images)}张 -> {ref_images}")
+        app.logger.info(f"Found Reference Docs: {len(ref_texts)}篇")
+        if ref_texts:
+            # 打印检索到的文本内容预览 (防止过长，截取前 500 字符)
+            preview_text = documents_text.replace('\n', ' ')[:500]
+            app.logger.info(f"Content Preview: {preview_text}...") 
+        else:
+            app.logger.info("Content: [EMPTY]")
+        app.logger.info("="*60 + "\n")
+        # ============================================================
+            
+        # --- B. 处理当前患者图片 ---
+        patient_images = []
+        if q_imgs:
+            if isinstance(q_imgs, list):
+                patient_images.extend([img for img in q_imgs if img])
+            elif isinstance(q_imgs, str) and q_imgs:
+                patient_images.append(q_imgs)
+
+        # --- C. 渲染模板 ---
         p = _safe_render(
             template_obj, 
             question=q, 
             documents=documents_text, 
-            images=images
+            images=ref_images,           
+            patient_images=patient_images 
         )
         
         prompt_ls.append(p)
-        image_paths_ls.append(images)
-        
-    app.logger.info(f"prompt_ls: {prompt_ls}")
-    app.logger.info(f"image_paths_ls: {image_paths_ls}")
 
-    # 返回一个字典，方便后续解包传给 generation 函数
+        # --- D. 组装路径 ---
+        combined_images = ref_images + patient_images
+        final_image_paths_ls.append(combined_images)
+    
     return {
         "text_prompt_ls": prompt_ls,
-        "image_paths_ls": image_paths_ls
+        "image_paths_ls": final_image_paths_ls
     }
 
 # ==================== SurveyCPM Prompts ====================
