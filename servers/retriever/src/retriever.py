@@ -1,8 +1,10 @@
 import asyncio
 import gc
 import os
+import base64
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from openai.types.create_embedding_response import CreateEmbeddingResponse
 
 import aiohttp
 import orjson
@@ -35,7 +37,7 @@ class Retriever:
         )
         mcp_inst.tool(
             self.retriever_search,
-            output="q_ls,top_k,query_instruction,collection_name->ret_psg",
+            output="q_ls,top_k,query_instruction,collection_name,is_multimodal->ret_psg",
         )
         mcp_inst.tool(
             self.retriever_batch_search,
@@ -73,6 +75,64 @@ class Retriever:
             Filtered dictionary
         """
         return {k: v for k, v in (d or {}).items() if k not in banned and v is not None}
+
+    # [新增] 辅助函数：构造 Qwen3-VL 的 Chat Embedding Messages
+    def _build_qwen3_messages(self, text_content: str, image_path: Optional[str] = None, instruction: str = "Represent the user's input.") -> List[Dict[str, Any]]:
+        messages = [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": instruction}],
+            }
+        ]
+        
+        user_content = []
+        # 1. 图片部分
+        if image_path and os.path.exists(image_path):
+            try:
+                with open(image_path, "rb") as img_f:
+                    b64_str = base64.b64encode(img_f.read()).decode("utf-8")
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64_str}"}
+                })
+            except Exception as e:
+                app.logger.warning(f"Failed to encode image {image_path}: {e}")
+        
+        # 2. 文本部分
+        if text_content:
+            user_content.append({"type": "text", "text": text_content})
+        
+        # 容错：如果既没图片也没文本（或只有图片），补一个空文本以符合 API 习惯
+        if not text_content and (not image_path or not user_content): 
+             user_content.append({"type": "text", "text": ""})
+        elif not text_content and image_path:
+             # 有图片无文本，Qwen3 示例中补了空文本
+             user_content.append({"type": "text", "text": ""})
+
+        messages.append({"role": "user", "content": user_content})
+        messages.append({"role": "assistant", "content": [{"type": "text", "text": ""}]})
+        return messages
+
+    # [新增] 辅助函数：执行单条 Chat Embedding 请求
+    async def _fetch_single_chat_embedding(self, messages: List[Dict]) -> List[float]:
+        try:
+            # 使用 client.post 访问 vLLM 的 /embeddings 接口
+            # 注意：vLLM 的 Qwen3-VL 扩展参数放 body 里
+            response = await self.model.post(
+                "/embeddings",
+                cast_to=CreateEmbeddingResponse,
+                body={
+                    "model": self.model_name,
+                    "messages": messages,
+                    "continue_final_message": True, # Qwen3-VL 关键参数
+                    "add_special_tokens": True,     # Qwen3-VL 关键参数
+                },
+            )
+            return response.data[0].embedding
+        except Exception as e:
+            app.logger.error(f"Chat Embedding Request Failed: {e}")
+            # 返回全0向量或抛出，视需求而定。这里抛出以便上层感知
+            raise e
 
     async def retriever_init(
         self,
@@ -300,7 +360,32 @@ class Retriever:
                             item = orjson.loads(line)
                         except orjson.JSONDecodeError as e:
                             raise ToolError(f"Invalid JSON on line {i}: {e}") from e
-                        if not is_multimodal or self.backend == "bm25":
+                        
+                        if self.backend == "openai" and is_multimodal:
+                            entry = {}
+                            # 提取文本
+                            if "contents" in item: 
+                                entry["text"] = item["contents"]
+                            elif "text" in item: 
+                                entry["text"] = item["text"]
+                            else: 
+                                entry["text"] = ""
+                            
+                            # 提取图片
+                            img_path = item.get("image_path", item.get("image", None))
+                            if img_path:
+                                if not os.path.isabs(str(img_path)):
+                                    entry["image"] = str((corpus_dir / str(img_path)).resolve())
+                                else:
+                                    entry["image"] = str(img_path)
+                            if not entry:
+                                error_msg = f"Line {i}: both key 'text' and 'image' are missing. full item={item}"
+                                app.logger.error(error_msg)
+                                raise ValueError(error_msg)
+                            
+                            self.contents.append(entry)
+                            
+                        elif not is_multimodal or self.backend == "bm25":
                             if "contents" not in item:
                                 error_msg = f"Line {i}: missing key 'contents'. full item={item}"
                                 app.logger.error(error_msg)
@@ -525,14 +610,51 @@ class Retriever:
 
                 embeddings = await asyncio.to_thread(_encode_single)
 
+        elif self.backend == "openai" and is_multimodal:
+            assert "qwen3-vl" in self.model_name.lower()
+            import base64
+            
+            embeddings: list = []
+            with tqdm(
+                total=len(self.contents),
+                desc="[openai] Embedding:",
+                unit="item",
+            ) as pbar:
+                for start in range(0, len(self.contents), self.batch_size):
+                    chunk = self.contents[start : start + self.batch_size]
+                    tasks = []
+                    
+                    for item in chunk:
+                        # 解析 item (可能是 dict 也可能是 str)
+                        text_content = ""
+                        image_path = None
+                        
+                        if isinstance(item, dict):
+                            text_content = item.get("text", "")
+                            image_path = item.get("image")
+                        else:
+                            text_content = str(item)
+                        
+                        # 构造 messages
+                        msgs = self._build_qwen3_messages(text_content, image_path)
+                        
+                        # 创建并发任务
+                        tasks.append(self._fetch_single_chat_embedding(msgs))
+                    
+                    # 并发执行 Batch
+                    if tasks:
+                        batch_results = await asyncio.gather(*tasks)
+                        embeddings.extend(batch_results)
+                    
+                    pbar.update(len(chunk))
+                
         elif self.backend == "openai":
-            if is_multimodal:
-                err_msg = (
-                    "openai backend does not support image embeddings in this path."
-                )
-                app.logger.error(err_msg)
-                raise ValueError(err_msg)
-
+            # if is_multimodal:
+            #     err_msg = (
+            #         "openai backend does not support image embeddings in this path."
+            #     )
+            #     app.logger.error(err_msg)
+            #     raise ValueError(err_msg)
             embeddings: list = []
             with tqdm(
                 total=len(self.contents),
@@ -763,6 +885,7 @@ class Retriever:
         top_k: int = 5,
         query_instruction: str = "",
         collection_name: str = "",
+        is_multimodal: bool = False,
     ) -> Dict[str, List[List[str]]]:
         """Search for passages using query embeddings.
 
@@ -846,6 +969,31 @@ class Retriever:
 
                 query_embedding = await asyncio.to_thread(_encode_single)
 
+        elif self.backend == "openai" and is_multimodal:
+            query_embedding = []
+            for i in tqdm(
+                range(0, len(queries), self.batch_size),
+                desc="[openai] Embedding:",
+                unit="batch",
+            ):
+                chunk = queries[i : i + self.batch_size]
+                tasks = []
+                for q in chunk:
+                    text_part = ""
+                    img_part = None
+                    if isinstance(q, dict):
+                        text_part = q.get("text", "")
+                        img_part = q.get("image")
+                    else:
+                        text_part = str(q)
+                        
+                    msgs = self._build_qwen3_messages(text_part, img_part, instruction)
+                    tasks.append(self._fetch_single_chat_embedding(msgs))
+                
+                if tasks:
+                    batch_res = await asyncio.gather(*tasks)
+                    query_embedding.extend(batch_res)
+            
         elif self.backend == "openai":
             query_embedding = []
             for i in tqdm(
